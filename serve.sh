@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A5 GLM-5.2 / HiSparse，单文件版。无需 env.sh、run.sh、bench.py 或外置 worker。
+# A5 GLM-5.2 / HiSparse 或全 HBM，单文件版。无需 env.sh、run.sh、bench.py 或外置 worker。
 set -euo pipefail
 
 # 常改参数。可直接改这里，也可以在 bash serve.sh 前用同名环境变量覆盖。
@@ -21,23 +21,26 @@ unset VLLM_VERSION VLLM_ASCEND_HISPARSE_FUSED VLLM_ASCEND_HISPARSE_COPYSFA_V2
 
 usage() {
     cat <<'HELP'
-用法  bash serve.sh on|off [新实验目录] [--profile-dir 目录] [--installed] [--dry-run]
-  on   开启 HiSparse 融合算子
-  off  使用 HiSparse baseline
+用法  bash serve.sh on|off|hbm [新实验目录] [--profile-dir 目录] [--installed] [--dry-run]
+  on   启用 HiSparse 和融合算子（默认）
+  off  启用 HiSparse，关闭融合算子（baseline）
+  hbm  关闭 HiSparse，KV Cache 全部驻留 HBM，不卸载到 Host
   默认采集路径为 实验目录/profile/。相对路径以执行命令时的目录为准。
   --profile-dir  直接指定 torch_profiler_dir，不再自动追加 profile/
   --installed    使用当前 python3 环境中安装的 vLLM、vLLM-Ascend 和自定义算子
   --dry-run      只打印命令 JSON，不启动模型、不创建目录
 示例  bash serve.sh on ./lim_bs6
       PROFILE_BATCH_SIZE=4 bash serve.sh off ./baseline_bs4 --profile-dir /home/w00916487/traces/bs4
+      DP=4 TP=2 MAX_MODEL_LEN=67584 bash serve.sh hbm ./hbm_dp4tp2
 服务就绪后另开终端发送请求，使用 trigger_profile.py 或 /start_profile 和 /stop_profile 采集。
 HELP
 }
 die() { printf 'serve.sh  %s\n' "$*" >&2; exit 2; }
 mode=${1:-on}
 case "$mode" in
-    on) fused=true ;;
-    off) fused=false ;;
+    on)  fusion_args=(--additional-config '{"enable_hisparse_fused":true}') ;;
+    off) fusion_args=(--additional-config '{"enable_hisparse_fused":false}') ;;
+    hbm) fusion_args=() ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -61,7 +64,7 @@ done
 MODEL=$(realpath -m -- "$MODEL")
 out=$(realpath -m -- "${out:-manual-$mode-$(date +%Y%m%d-%H%M%S)}")
 profile=$(realpath -m -- "${profile:-$out/profile}")
-export SERVE_RUN_DIR="$out" SERVE_QUERY_COUNT=$((MTP_TOKENS + 1))
+export SERVE_MODE="$mode" SERVE_RUN_DIR="$out" SERVE_QUERY_COUNT=$((MTP_TOKENS + 1))
 
 # 默认选择已编译的 A5 版本，不依赖脚本存放位置，也不读取原来的 shell 脚本。
 if (( installed )); then
@@ -95,6 +98,15 @@ print(json.dumps(dict(
     active_iterations=5, warmup_iterations=0, wait_iterations=0,
 ), ensure_ascii=False))' "$profile")
 
+if [[ $mode == hbm ]]; then
+    cache_args=(--attention-config '{"indexer_kv_dtype":"fp8"}')
+else
+    cache_args=(
+        --attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}'
+        --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":48}}'
+    )
+fi
+
 spec=()
 if (( MTP_TOKENS > 0 )); then spec=(--spec-method mtp --spec-tokens "$MTP_TOKENS"); fi
 cmd=(
@@ -108,11 +120,10 @@ cmd=(
     --seed 1024 --trust-remote-code --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
     --tool-call-parser glm47 --reasoning-parser glm45 --enable-auto-tool-choice
     --aggregate-engine-logging --quantization ascend --kv-cache-dtype fp8
-    --attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}'
-    --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":48}}'
+    "${cache_args[@]}"
     "${spec[@]}"
     --profiler-config "$profiler"
-    --additional-config "{\"enable_hisparse_fused\":$fused}"
+    "${fusion_args[@]}"
 )
 if (( dry )); then
     exec "$helper" -c 'import json,sys; print(json.dumps(sys.argv[1:], ensure_ascii=False, indent=2))' "${cmd[@]}"
@@ -142,7 +153,7 @@ class DP0Worker(NPUWorker):
         if self.parallel_config.data_parallel_rank != 0:
             return
         result = super().profile(is_start, *args, **kwargs)
-        if not is_start:
+        if not is_start and os.environ.get("SERVE_MODE") != "hbm":
             try:
                 self._snapshot_refills()
             except Exception as exc:
@@ -187,5 +198,10 @@ for name in ("vllm", "vllm_ascend", "dp0worker"):
     print(name, spec.origin)
 Path("command.json").write_text(json.dumps(sys.argv[1:], ensure_ascii=False, indent=2), encoding="utf-8")
 ' "${cmd[@]}"
-printf 'Fusion = %s\nRun directory = %s\nDP0 torch_profiler_dir = %s\n' "$mode" "$out" "$profile"
+if [[ $mode == hbm ]]; then
+    printf 'Mode = hbm (HiSparse disabled)\n'
+else
+    printf 'Fusion = %s\n' "$mode"
+fi
+printf 'Run directory = %s\nDP0 torch_profiler_dir = %s\n' "$out" "$profile"
 exec "${cmd[@]}"
